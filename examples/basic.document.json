@@ -1,0 +1,28 @@
+{
+  "title": "업무 문서 예제",
+  "format": "synthetic",
+  "sections": [{ "page": { "widthPt": 595.28, "marginsPt": { "left": 42.52, "right": 42.52 } } }],
+  "blocks": [
+    { "id": "demo/title", "type": "paragraph", "text": "업무 문서 예제", "style": { "align": "center", "bold": true } },
+    { "id": "demo/chapter-1", "type": "paragraph", "text": "제1장 총칙", "style": { "align": "center", "bold": true } },
+    { "id": "demo/article-1", "type": "paragraph", "text": "제1조(목적) 이 문서는 문단과 표를 편집 가능한 Excel 셀로 옮기는 합성 예제입니다." },
+    { "id": "demo/article-1/paragraph-1", "type": "paragraph", "text": "① 항목의 원문과 식별 코드는 셀의 표시 위치와 연결됩니다." },
+    { "id": "demo/article-1/item-1", "type": "paragraph", "text": "자동 번호는 원문과 분리된 표시 정보로 적용할 수 있습니다.", "displayPrefix": "1. " },
+    { "id": "demo/table-1", "type": "table", "table": {
+      "rows": 4, "cols": 3, "widthPt": 450, "columnWidthsPt": [90, 180, 180],
+      "cells": [
+        { "row": 0, "col": 0, "rowSpan": 1, "colSpan": 3, "paragraphs": [{ "id": "demo/table-title", "text": "업무 역할 표", "style": { "align": "center", "bold": true } }] },
+        { "row": 1, "col": 0, "paragraphs": [{ "id": "demo/header-1", "text": "구분", "style": { "bold": true } }] },
+        { "row": 1, "col": 1, "paragraphs": [{ "id": "demo/header-2", "text": "담당", "style": { "bold": true } }] },
+        { "row": 1, "col": 2, "paragraphs": [{ "id": "demo/header-3", "text": "확인 사항", "style": { "bold": true } }] },
+        { "row": 2, "col": 0, "paragraphs": [{ "id": "demo/type-a", "text": "접수" }] },
+        { "row": 2, "col": 1, "paragraphs": [{ "id": "demo/owner-a", "text": "담당자 A" }] },
+        { "row": 2, "col": 2, "paragraphs": [{ "id": "demo/check-a", "text": "문서 번호와 제목 확인" }] },
+        { "row": 3, "col": 0, "paragraphs": [{ "id": "demo/type-b", "text": "검토" }] },
+        { "row": 3, "col": 1, "paragraphs": [{ "id": "demo/owner-b", "text": "담당자 B" }] },
+        { "row": 3, "col": 2, "paragraphs": [{ "id": "demo/check-b", "text": "항목별 내용 확인\n검토 결과 기록" }] }
+      ]
+    } },
+    { "id": "demo/literal", "type": "paragraph", "text": "=SUM(1,2)" }
+  ]
+}
