@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { convertDocument, renderXlsx } from '../src/index.ts';
+import { convertDocument, renderXlsx, getDisplayText } from '../src/index.ts';
 import type { DocumentSource } from '../src/types.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -61,6 +61,44 @@ test('literal text and worksheet names are escaped without becoming formulas', (
   assert.throws(() => renderXlsx(layout, { sheetName: 'bad/name' }), /worksheet name/);
 });
 
+test('continuation indentation reaches editable cells while canonical spaces and parent mapping remain intact', () => {
+  const p = (id: string, text: string, index: number) => ({id,text,sourceIndex:index,sectionIndex:0,
+    style:{align:'justify',indentPt:-12,marginLeftPt:0,fontSizePt:13,fontName:'Example'},
+    lineSegments:[{vertpos:index*2340,vertsize:1300,spacing:1040}]});
+  const source = {format:'hwp',blocks:[p('anchor','  2.3.1 앞 항목의 본문',0),p('continued','                   이어지는 본문',1)]};
+  const {layout,xlsx} = convertDocument(source);
+  const continued = layout.units.find(unit=>unit.unit_id==='continued')!;
+  const anchorCell = layout.cells.find(cell=>cell[6]==='anchor')!;
+  const bodyCell = layout.cells.find(cell=>cell[6]==='continued')!;
+  assert.equal(continued.body_text,source.blocks[1]!.text);
+  assert.equal(continued.continuationOf,'anchor');
+  assert.equal(getDisplayText(continued),'이어지는 본문');
+  assert.ok(bodyCell[1]>anchorCell[1]);
+  assert.equal(layout.metrics.indentationCorrections,1);
+  const sheet=entries(xlsx).get('xl/worksheets/sheet1.xml')!;
+  assert.ok(sheet.includes('>이어지는 본문</t>'));
+  assert.ok(!sheet.includes('                   이어지는 본문'));
+  const unadjusted=convertDocument(source,{normalizeContinuationIndent:false}).layout;
+  assert.equal(getDisplayText(unadjusted.units[1]!),source.blocks[1]!.text);
+  assert.equal(unadjusted.units[1]!.continuationOf,undefined);
+  const duplicate={...source,blocks:[...source.blocks,{id:'table',type:'table',table:{rows:1,cols:1,cells:[{row:0,col:0,paragraphs:[{id:'anchor',text:'다른 원문'}]}]}}]};
+  assert.equal(convertDocument(duplicate).layout.metrics.indentationCorrections,0);
+  const narrowParent=p('single-line','  2.3.1 '+'가'.repeat(42),0);
+  Object.assign(narrowParent.style,{marginRightPt:20});
+  const widthSource={format:'hwp',blocks:[narrowParent,p('child','                   이어지는 본문',1)]};
+  const fitted=convertDocument(widthSource,{measureText:text=>text.length*10}).layout;
+  const first=fitted.units.find(unit=>unit.unit_id==='single-line')!;
+  const columns=(ref:string)=>[...ref.replace(/\d/g,'')].reduce((n,char)=>n*26+char.charCodeAt(0)-64,0);
+  assert.equal(columns(first.source_range.split(':')[1]!),fitted.max_col,'Use available page margin to preserve an evidenced single source line.');
+  assert.equal(first.body_text,narrowParent.text);
+});
+
+test('the writer still accepts saved version-one layouts without display edits', () => {
+  const {layout,xlsx}=convertDocument(example);
+  const previous={...layout,format:'doc2excel-layout/1' as const};
+  assert.deepEqual(renderXlsx(previous),xlsx);
+});
+
 test('changed text, invalid merge plans and missing source links fail before writing', () => {
   const { layout } = convertDocument(example);
   const changed = structuredClone(layout);
@@ -85,7 +123,7 @@ test('CLI produces XLSX and layout, refuses accidental overwrite, and supports e
     const first = run(args);
     assert.equal(first.status, 0, first.stderr);
     entries(readFileSync(output));
-    assert.equal(JSON.parse(readFileSync(layout, 'utf8')).format, 'doc2excel-layout/1');
+    assert.equal(JSON.parse(readFileSync(layout, 'utf8')).format, 'doc2excel-layout/3');
     const before = readFileSync(output);
     const second = run(args);
     assert.equal(second.status, 1);
