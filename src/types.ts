@@ -75,11 +75,23 @@ export interface LayoutOptions {
   maxColumns?: number;
   fontName?: string;
   normalizePdfAlignment?: boolean;
+  /** Conservative HWP/HWPX continuation alignment; canonical text is unchanged. */
+  normalizeContinuationIndent?: boolean;
+  /** Reflow verified PDF physical line/page breaks, retaining canonical source units. */
+  normalizePdfFlow?: boolean;
+  /** Optional target-font advance measurement, in points. */
+  measureText?: (text: string, font: {fontName: string; fontSizePt: number; bold: boolean}) => number;
+  /** Extra space after each text block, in points. */
+  paragraphPaddingPt?: number;
+  /** Override the font profile's line pitch when a target renderer is calibrated. */
+  lineHeightMultiplier?: number;
 }
 
 export interface SourcePart {id: string; text: string; start?: number; end?: number}
 /** Offset is a UTF-16 code-unit index into the unmodified body_text. */
 export interface DisplayInsertion {offset: number; text: string}
+/** Presentation-only edit. Offsets refer to the original UTF-16 body_text. */
+export interface DisplayEdit {offset: number; deleteCount: number; text: string}
 
 export interface LayoutUnit {
   unit_id: string;
@@ -101,6 +113,8 @@ export interface LayoutUnit {
   parent_table_id: string;
   displayPrefix: string;
   displayInsertions: DisplayInsertion[];
+  displayEdits?: DisplayEdit[];
+  continuationOf?: string;
 }
 
 export type BorderSide = 'left' | 'right' | 'top' | 'bottom';
@@ -130,10 +144,10 @@ export interface LayoutSheet {
   rows: LayoutRow[]; columns: LayoutColumn[]; merges: LayoutMerge[]; settings: LayoutSetting[];
 }
 export interface LayoutTable {id: string; parentTableId: string; rows: number; cols: number; sourceCells: number; startRow: number; endRow: number; nestedTables: number}
-export interface FlattenedTable {id: string; reason: string}
+export interface FlattenedTable {id: string; reason: string; parentTableId?:string}
 export interface AlignmentChange {
   id: string | null; location: string; sourcePage: number | null; kind: string;
-  from: string; to: 'left'; reason: 'numbered-pdf-body'; sourceBboxPt: number[] | null;
+  from: string; to: 'left'; reason: 'numbered-pdf-body' | 'full-width-pdf-body'; sourceBboxPt: number[] | null;
 }
 export interface AlignmentNormalization {ruleVersion: string | null; changes: AlignmentChange[]}
 export interface LayoutMetrics {
@@ -145,9 +159,16 @@ export interface LayoutMetrics {
   sourceTextExact: boolean; nonOverlapping: boolean; maxRowHeightPt: number;
   /** Heights are approximations; merged-cell autofit and hanging indentation are not resolved. */
   estimatedHeights: boolean; imagesRendered: boolean;
+  indentationCorrections?: number;
+  /** Number of safe body paragraphs measured by native Excel in the latest calibration batch. */
+  paragraphHeightCalibrations?: number;
+  paragraphHeightCalibrationSkipped?: number;
 }
 export interface LayoutResult {
-  format: 'doc2excel-layout/1'; engine: string;
+  format: 'doc2excel-layout/1' | 'doc2excel-layout/2' | 'doc2excel-layout/3'; engine: string;
+  presentation_flow?: PresentationFlow;
+  /** Logical selection only: cell layout and canonical text remain unchanged. */
+  selection_groups?: SelectionGroup[];
   units: LayoutUnit[]; cells: CellRecord[]; rows: LayoutRow[]; columns: LayoutColumn[];
   merges: LayoutMerge[]; settings: LayoutSetting[]; styles: StyleRecord[];
   max_row: number; max_col: number; sheet: LayoutSheet;
@@ -155,4 +176,19 @@ export interface LayoutResult {
   alignmentNormalization: AlignmentNormalization;
   tables: LayoutTable[]; flattenedTables: FlattenedTable[];
   warnings: string[]; sourceWarnings: string[]; metrics: LayoutMetrics;
+}
+
+/** Hidden source fragments remain addressable; visible leaders compose their text. */
+export interface PresentationFlow {
+  groups: Array<{leader_unit_id:string; members:Array<{unit_id:string; separator:''|' '}>}>;
+  hidden_units: Array<{unit_id:string; reason:'page-footer'|'joined-continuation'}>;
+}
+
+export interface SelectionGroup {
+  group_id:string;
+  kind:'table';
+  anchor_unit_id:string;
+  unit_ids:string[];
+  table_ids:string[];
+  title_unit_ids:string[];
 }

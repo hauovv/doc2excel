@@ -1,6 +1,6 @@
 {
   "name": "doc2excel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Reconstruct parsed document paragraphs and tables as editable Excel cells.",
   "private": true,
   "type": "module",

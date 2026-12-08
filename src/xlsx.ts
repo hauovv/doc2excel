@@ -1,6 +1,7 @@
 /** Minimal editable OOXML writer for buildLayout results. No filesystem or SQL access. */
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
+import { resolvePresentationTexts } from './presentation-flow.ts';
 import type { LayoutResult } from './types.ts';
 
 export interface XlsxOptions { sheetName?: string }
@@ -89,21 +90,12 @@ function makeWorksheet(layout: LayoutResult): string {
   const styleIds = new Set(layout.styles.map(s => s.style_id));
   if (!styleIds.size || styleIds.size !== layout.styles.length || layout.styles.some((s, i) => s.style_id !== i)) fail('Style IDs must be contiguous and unique.');
   const texts = new Map<string, string>();
+  const presentationTexts=resolvePresentationTexts(layout);
   const unitRanges = new Map<string, Rect>();
   for (const unit of layout.units) {
     if (!unit.unit_id || texts.has(unit.unit_id) || typeof unit.body_text !== 'string') fail('Invalid or repeated document unit.');
     if (createHash('sha256').update(unit.body_text).digest('hex') !== unit.content_sha256) fail('Document text checksum mismatch: ' + unit.unit_id);
-    let text = unit.body_text;
-    const insertions = (unit.displayInsertions ?? []).map((v, index) => ({ ...v, index }));
-    for (const item of insertions) {
-      integer(item.offset, 0, text.length, 'display insertion offset');
-      if (typeof item.text !== 'string') fail('Invalid display insertion text.');
-      const before = text.charCodeAt(item.offset - 1), after = text.charCodeAt(item.offset);
-      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) fail('Display insertion splits a surrogate pair.');
-    }
-    insertions.sort((a, b) => b.offset - a.offset || b.index - a.index);
-    for (const item of insertions) text = text.slice(0, item.offset) + item.text + text.slice(item.offset);
-    texts.set(unit.unit_id, spreadsheetText(text));
+    texts.set(unit.unit_id, spreadsheetText(presentationTexts.get(unit.unit_id)!));
     const bounds = range(unit.source_range), anchor = range(unit.source_cell);
     if (bounds.row !== anchor.row || bounds.col !== anchor.col || anchor.row !== anchor.lastRow || anchor.col !== anchor.lastCol) fail('Unit anchor differs from its range.');
     unitRanges.set(unit.unit_id, bounds);
@@ -116,11 +108,11 @@ function makeWorksheet(layout: LayoutResult): string {
     if (active.some(m => m.col <= current.lastCol && current.col <= m.lastCol)) fail('Overlapping merged ranges.');
     active.push(current);
   }
-  const rows = new Map<number, { height: number; cells: string[] }>();
+  const rows = new Map<number, { height: number; cells: string[]; hidden:boolean }>();
   for (const row of sheet.rows) {
     integer(row.row_no, 1, sheet.max_row, 'layout row');
     if (rows.has(row.row_no) || !Number.isFinite(row.height_pt) || row.height_pt <= 0 || row.height_pt > 409.5) fail('Invalid or duplicate row layout.');
-    rows.set(row.row_no, { height: row.height_pt, cells: [] });
+    rows.set(row.row_no, { height: row.height_pt, cells: [],hidden:String(JSON.parse(row.attributes_json).hidden)==='1' });
   }
   const cells = sheet.cell_records.map(c => [...c] as typeof c);
   let cellCount = cells.length;
@@ -174,7 +166,7 @@ function makeWorksheet(layout: LayoutResult): string {
     return `<col min="${c.min_col}" max="${c.max_col}" width="${c.width}" customWidth="1"/>`;
   });
   if (columns.length) children.push({ tag: 'cols', text: '<cols>' + columns.join('') + '</cols>' });
-  children.push({ tag: 'sheetData', text: '<sheetData>' + [...rows].sort(([a], [b]) => a - b).map(([n, r]) => `<row r="${n}" ht="${r.height}" customHeight="1">${r.cells.join('')}</row>`).join('') + '</sheetData>' });
+  children.push({ tag: 'sheetData', text: '<sheetData>' + [...rows].sort(([a], [b]) => a - b).map(([n, r]) => `<row r="${n}" ht="${r.height}" customHeight="1"${r.hidden?' hidden="1"':''}>${r.cells.join('')}</row>`).join('') + '</sheetData>' });
   if (merges.length) children.push({ tag: 'mergeCells', text: `<mergeCells count="${merges.length}">` + merges.map(m => `<mergeCell ref="${m.ref}"/>`).join('') + '</mergeCells>' });
   children.sort((a, b) => settingsOrder.indexOf(a.tag) - settingsOrder.indexOf(b.tag));
   return XML + `<worksheet xmlns="${NS}">` + children.map(c => c.text).join('') + '</worksheet>';
@@ -208,7 +200,7 @@ function zipParts(parts: ReadonlyMap<string, string>): Buffer {
 
 /** Render a fresh single-sheet XLSX. Accepts buildLayout output, not arbitrary raw OOXML. */
 export function renderXlsx(layout: LayoutResult, options: XlsxOptions = {}): Uint8Array {
-  if (!layout || layout.format !== 'doc2excel-layout/1' || !layout.sheet || !Array.isArray(layout.units)) fail('Unsupported layout format.');
+  if (!layout || !['doc2excel-layout/1','doc2excel-layout/2','doc2excel-layout/3'].includes(layout.format) || !layout.sheet || !Array.isArray(layout.units)) fail('Unsupported layout format.');
   const name = options.sheetName ?? layout.sheet.name ?? 'Document';
   if (typeof name !== 'string' || !name.trim() || name.length > 31 || /[\\/*?:\[\]\u0000-\u001F\uFFFE\uFFFF]/.test(name) || name.startsWith("'") || name.endsWith("'") || hasUnpairedSurrogate(name)) fail('Invalid worksheet name.');
   const styles = layout.compatibility_parts.filter(p => p.path === 'xl/styles.xml');

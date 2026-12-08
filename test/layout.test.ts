@@ -38,7 +38,7 @@ test('preserves frozen source paragraphs, stable identifiers and exact canonical
   const before=JSON.stringify(source);
   const layout=buildLayout(source);
   assert.equal(JSON.stringify(source),before);
-  assert.equal(layout.format,'doc2excel-layout/1');
+  assert.equal(layout.format,'doc2excel-layout/3');
   assert.deepEqual(layout.units.map(unit=>unit.unit_id),['title','article','item']);
   assert.deepEqual(layout.units.map(unit=>unit.body_text),source.blocks!.map(block=>block.text));
   for(const unit of layout.units){
