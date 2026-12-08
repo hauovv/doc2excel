@@ -4,7 +4,7 @@
   "description": "Reconstruct parsed document paragraphs and tables as editable Excel cells.",
   "private": true,
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "engines": { "node": ">=22.18.0" },
   "exports": "./src/index.ts",
   "scripts": {

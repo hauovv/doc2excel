@@ -88,4 +88,4 @@ const { layout, xlsx } = convertDocument(input, {
 
 ## 라이선스
 
-라이선스는 아직 정하지 않았으며 `package.json`은 `UNLICENSED`로 표시합니다. 저장소 공개 자체를 별도의 재사용 라이선스 부여로 안내하지 않습니다.
+이 프로젝트는 [MIT 라이선스](LICENSE)로 배포합니다.
