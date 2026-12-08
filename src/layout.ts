@@ -2,12 +2,19 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {normalizePdfAlignment} from './pdf-alignment.ts';
+import {estimateTextHeight, measureTextWidth} from './text-metrics.ts';
+import {planParagraphGeometry} from './paragraph-geometry.ts';
+import type {ParagraphGeometry} from './paragraph-geometry.ts';
+import {getDisplayText} from './display-text.ts';
+import {planPdfFlow} from './pdf-flow.ts';
+import {buildSelectionGroups} from './selection-groups.ts';
+import type {DisplayEdit} from './types.ts';
 import type {DocumentSource, LayoutOptions, LayoutResult, SourceBlock, SourceParagraph, SourceTableData, SourceTableCell, SourcePart, DisplayInsertion, LayoutUnit, StyleProperties, StyleRecord, StyleDefinition, BorderSide, LayoutTable, FlattenedTable, CellRecord, LayoutMerge, LayoutSheet} from './types.ts';
 
 interface Rectangle {row:number; lastRow:number; startCol:number; endCol:number; unit?:LayoutUnit; style:StyleProperties; table:boolean}
 interface RegisteredPart {id:string; text:string; p:SourceParagraph; loc:string}
 interface NormalizedTable extends SourceTableData {cells:SourceTableCell[]; nr:number; nc:number; cuts:number[]; width:number}
-interface TextPlacement {text:string; id:string; sourceParts:SourcePart[]; sc:number; ec:number; start:number; end:number; style:StyleProperties; kind:string; tableId?:string; parentTableId?:string; fragment?:number; displayInsertions?:DisplayInsertion[]}
+interface TextPlacement {text:string; id:string; sourceParts:SourcePart[]; sc:number; ec:number; start:number; end:number; style:StyleProperties; kind:string; tableId?:string; parentTableId?:string; fragment?:number; displayInsertions?:DisplayInsertion[]; displayEdits?:DisplayEdit[]; continuationOf?:string}
 interface PreparedCell {c:SourceTableCell; ps:SourceParagraph[]; sp:SourcePart[]; text:string; displayLength:number; displayInsertions:DisplayInsertion[]; sc:number; ec:number; style:StyleProperties; needed:number; rs:number; id:string}
 
 const NS='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -30,7 +37,7 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
  const warnings:string[]=[],warningSet=new Set<string>();
  const warn=(s:string):void=>{if(!warningSet.has(s)){warningSet.add(s);warnings.push(s);}};
  const units:LayoutUnit[]=[],unitIds=new Set<string>(),rects:Rectangle[]=[],tables:LayoutTable[]=[],flattenedTables:FlattenedTable[]=[],rowHeights=new Map<number,number>([[1,8]]),breakRows:number[]=[];
- const parts=new Map<string,RegisteredPart>(),objectKeys=new WeakMap<SourceParagraph,string>(),covered=new Map<string,string>();
+ const parts=new Map<string,RegisteredPart>(),objectKeys=new WeakMap<SourceParagraph,string>(),covered=new Map<string,string>(),rawIdCounts=new Map<string,number>();
  let nextId=0,row=2,area='본문',chapter='',section='',article='',paragraph='',item='',sourceTableCount=0,nestedTableCount=0;
  const sections=source.sections||[];
  const sourceRoots=[...(source.blocks||[]).map((b,i)=>({b,loc:'blocks/'+i,aux:false})),
@@ -40,6 +47,7 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
  function registerParagraph(p:SourceParagraph,loc:string):void{
   if(!p||typeof p!=='object'||!textOf(p).trim())return;
   if(objectKeys.has(p))return;
+  if(p.id)rawIdCounts.set(p.id,(rawIdCounts.get(p.id)||0)+1);
   let id=String(p.id||'source/'+loc),text=textOf(p);
   if(parts.has(id)&&parts.get(id)!.text!==text){let n=2;while(parts.has(id+'~'+n))n++;warn('Duplicate paragraph identifier with different text was disambiguated.');id+='~'+n;}
   objectKeys.set(p,id);
@@ -64,15 +72,41 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
  // The caller's source is never mutated. Synthetic paragraph fallbacks belong to a copy.
  const roots=sourceRoots.map(({b,...m})=>({b:copy(b),...m}));
  roots.forEach(({b,loc})=>registerBlock(b,loc));
+ const pdfFlow=planPdfFlow(roots.filter(root=>!root.aux).map(root=>root.b),{format:source.format||source.source?.format||'',enabled:options.normalizePdfFlow!==false,sections});
+ const flowGroups=new Map<SourceParagraph,Array<{paragraph:SourceParagraph;separator:''|' '}>>(),flowOwners=new Map<SourceParagraph,SourceParagraph>();
+ const flowHidden=new Map<SourceParagraph,'page-footer'|'joined-continuation'>();
+ for(const p of pdfFlow.footers)if(p.id&&rawIdCounts.get(p.id)===1)flowHidden.set(p,'page-footer');
+ for(const group of pdfFlow.continuationGroups){
+  const a=group.anchor,b=group.continuation,leader=flowOwners.get(a)||a;
+  if(!a.id||!b.id||rawIdCounts.get(a.id)!==1||rawIdCounts.get(b.id)!==1||flowOwners.has(b)||flowHidden.has(b))continue;
+  const members=flowGroups.get(leader)||[];
+  if(textOf(leader).length+members.reduce((n,m)=>n+textOf(m.paragraph).length+1,0)+textOf(b).length+1>MAX_TEXT)continue;
+  members.push({paragraph:b,separator:group.separator});flowGroups.set(leader,members);flowOwners.set(b,leader);flowHidden.set(b,'joined-continuation');
+ }
+ const hiddenRows=new Set<number>();
+ const geometry=options.normalizeContinuationIndent===false?new Map<SourceParagraph,ParagraphGeometry>():planParagraphGeometry(roots.filter(root=>!root.aux).map(root=>root.b),{
+  format:source.format||source.source?.format||'',
+  measureWidth:(text:string)=>measureTextWidth(text,{fontName:FONT,fontSizePt:14,bold:false,measureText:options.measureText}),
+ });
+ for(const [p,adjustment] of geometry)if(!p.id||(rawIdCounts.get(p.id)||0)!==1||(rawIdCounts.get(adjustment.continuationOf)||0)!==1)geometry.delete(p);
+ const singleLineParents=new Set<SourceParagraph>();
  function sectionWidth(index:number):number{
   const p=sections[index]?.page||{},m=p.marginsPt||{};
   return Math.max(100,finite(p.widthPt,595.28)-finite(m.left,42.51)-finite(m.right,42.51));
  }
  function paraBounds(p:SourceParagraph):[number,number]{
   const scale=WIDTH/sectionWidth(p.sectionIndex||0),style=p.style||{};
-  const left=clamp(finite(style.marginLeftPt)*scale,0,WIDTH*.65);
-  const right=clamp(WIDTH-Math.max(0,finite(style.marginRightPt))*scale,left+Math.min(100,WIDTH*.3),WIDTH);
+  const left=clamp(finite(style.marginLeftPt)*scale+(geometry.get(p)?.additionalLeftPt||0),0,WIDTH*.65);
+  const right=singleLineParents.has(p)?WIDTH:clamp(WIDTH-Math.max(0,finite(style.marginRightPt))*scale,left+Math.min(100,WIDTH*.3),WIDTH);
   return [left,right];
+ }
+ // A confirmed one-line numbered paragraph can need a little of its right margin
+ // when reconstructed at the fixed body font. Use only available page space.
+ for(const adjustment of geometry.values()){
+  const parent=parts.get(adjustment.continuationOf)?.p;
+  if(!parent||!Array.isArray(parent.lineSegments)||parent.lineSegments.length!==1||finite(parent.style?.marginRightPt)<=0)continue;
+  const [left,right]=paraBounds(parent),needed=measureTextWidth(textOf(parent),{fontName:FONT,fontSizePt:14,bold:false,measureText:options.measureText})+10;
+  if(needed>right-left&&needed<=WIDTH-left&&WIDTH-right<=28)singleLineParents.add(parent);
  }
  function normalizedTable(b:SourceBlock):NormalizedTable{
   const t=b.table||b,cells=t.cells||[];
@@ -129,13 +163,11 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
    alignment:{horizontal:align,vertical:table?'center':'top',wrapText:true,indent:0,textRotation:0},
    fill:{type:null,color:{type:'rgb',value:'00000000',tint:0}},borders:{left:{style:null,color:null},right:{style:null,color:null},top:{style:null,color:null},bottom:{style:null,color:null}},numberFormat:'@'};
  }
- function estimate(text:string,font:number,width:number):number{
-  const effective=Math.max(font,width*.88-8);let lines=0;
-  for(const line of text.split('\n')){let used=0;
-   for(const char of line){const weight=/[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(char)?1:char==='\t'?2:/[A-ZMW@]/.test(char)?.7:/\s/.test(char)?.3:.52;used+=font*weight;}
-   lines+=Math.max(1,Math.ceil(used/effective));
-  }
-  return Math.max(font+8,lines*font*1.38+8);
+ function estimate(text:string,style:StyleProperties,width:number):number{
+  const result=estimateTextHeight(text,{fontName:style.font.name,fontSizePt:style.font.size,bold:style.font.bold,widthPt:width,
+   paddingPt:clamp(finite(options.paragraphPaddingPt,8),0,80),lineHeightMultiplier:options.lineHeightMultiplier,measureText:options.measureText});
+  for(const message of result.warnings)warn(message);
+  return result.heightPt;
  }
  function sourceParts(paragraphs:SourceParagraph[]):SourcePart[]{return paragraphs.filter(p=>textOf(p).trim()).flatMap(p=>{const id=objectKeys.get(p);return id&&!covered.has(id)?[{id,text:textOf(p)}]:[];});}
  function chunks(text:string):Array<{text:string;start:number;end:number}>{
@@ -145,13 +177,14 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
   }
   return result.length?result:[{text:'',start:0,end:0}];
  }
- function addText({text,id,sourceParts:sp,sc,ec,start,end,style,kind,tableId='',parentTableId='',fragment=0,displayInsertions=[]}:TextPlacement):LayoutUnit{
+ function addText({text,id,sourceParts:sp,sc,ec,start,end,style,kind,tableId='',parentTableId='',fragment=0,displayInsertions=[],displayEdits=[],continuationOf}:TextPlacement):LayoutUnit{
   let uid=id+(fragment?'#fragment-'+fragment:'');
   if(unitIds.has(uid)){const base=uid;let n=2;while(unitIds.has(uid))uid=base+'~'+n++;warn('A repeated layout unit identifier was disambiguated.');}
   unitIds.add(uid);
   const range=`${columnName(sc)}${start}:${columnName(ec)}${end}`;
   const u:LayoutUnit={unit_id:uid,ordinal:units.length+1,kind,area,chapter,section,article,paragraph,item,body_text:text,content_sha256:hash(text),source_sheet:1,source_cell:columnName(sc)+start,source_range:range,sourceParts:sp,table_id:tableId,parent_table_id:parentTableId,
-   displayPrefix:displayInsertions.length===1&&displayInsertions[0].offset===0?displayInsertions[0].text:'',displayInsertions};
+   displayPrefix:displayInsertions.length===1&&displayInsertions[0].offset===0?displayInsertions[0].text:'',displayInsertions,
+   ...(displayEdits.length?{displayEdits}:{}),...(continuationOf?{continuationOf}:{})};
   units.push(u);rects.push({row:start,lastRow:end,startCol:sc,endCol:ec,unit:u,style,table:!!tableId});
   return u;
  }
@@ -161,27 +194,34 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
   const width=cuts[ec-1]-cuts[sc-2],pieces=chunks(text);
   if(pieces.length>1)warn('An exceptionally long source paragraph was divided into linked Excel-safe text fragments.');
   for(let i=0;i<pieces.length;i++){
-   const piece=pieces[i],displayInsertions=i===0&&prefix?[{offset:0,text:prefix}]:[],height=estimate((i===0?prefix:'')+piece.text,style.font.size,width),count=Math.max(1,Math.ceil(height/MAX_HEIGHT));
+   const piece=pieces[i],displayInsertions=i===0&&prefix?[{offset:0,text:prefix}]:[];
+   const adjustment=geometry.get(p),displayEdits:DisplayEdit[]=[...(adjustment?.displayEdits||[]),...(pdfFlow.paragraphs.get(p)?.displayEdits||[])].flatMap((edit:DisplayEdit)=>{
+    const start=Math.max(piece.start,edit.offset),end=Math.min(piece.end,edit.offset+edit.deleteCount);
+    return end>start?[{offset:start-piece.start,deleteCount:end-start,text:edit.text}]:[];
+   });
+   let visibleText=getDisplayText({body_text:piece.text,displayInsertions,displayEdits});
+   for(const member of flowGroups.get(p)||[])visibleText+=member.separator+getDisplayText({body_text:textOf(member.paragraph),displayEdits:pdfFlow.paragraphs.get(member.paragraph)?.displayEdits||[],displayInsertions:[]});
+   const height=estimate(visibleText,style,width),count=Math.max(1,Math.ceil(height/MAX_HEIGHT));
    if(p.pageBreak&&row>2)breakRows.push(row);
    const fr=pieces.length>1?[{...sp[0],text:piece.text,start:piece.start,end:piece.end}]:sp;
-   addText({text:piece.text,id:sp[0].id,sourceParts:fr,sc,ec,start:row,end:row+count-1,style,kind,tableId,fragment:pieces.length>1?i+1:0,displayInsertions});
-   for(let r=row;r<row+count;r++)rowHeights.set(r,round(height/count));row+=count;
+   addText({text:piece.text,id:sp[0].id,sourceParts:fr,sc,ec,start:row,end:row+count-1,style,kind,tableId,fragment:pieces.length>1?i+1:0,displayInsertions,displayEdits,continuationOf:adjustment?.continuationOf});
+   for(let r=row;r<row+count;r++){rowHeights.set(r,round(height/count));if(flowHidden.has(p))hiddenRows.add(r);}row+=count;
   }
   covered.set(sp[0].id,text);
  }
- function flatTable(b:SourceBlock,reason:string):void{
+ function flatTable(b:SourceBlock,reason:string,parentTableId=''):void{
   const t=b.table||b;warn(reason);
   const tableId=String(b.id||'table/'+(++nextId));
-  flattenedTables.push({id:tableId,reason});
+  flattenedTables.push({id:tableId,reason,parentTableId});
   for(const c of t.cells||[]){for(const p of c.paragraphs||(c._layoutParagraph?[c._layoutParagraph]:[]))addParagraph(p,{forcedKind:'표 항목',tableId});for(const n of c.nestedTables||[])addTable(n,tableId);}
   rowHeights.set(row++,8);
  }
  function addTable(b:SourceBlock,parentTableId=''):void{
   const t=normalizedTable(b),tableId=String(b.id||'table/'+(++nextId));
-  if(t.nc>MAX_COLS)return flatTable(b,'A table wider than the supported column limit was unfolded into editable cell entries.');
+  if(t.nc>MAX_COLS)return flatTable(b,'A table wider than the supported column limit was unfolded into editable cell entries.',parentTableId);
   const grid=t.cuts.map(nearest);
   if(grid.some((v,i)=>i&&v<=grid[i-1])){
-   if(cuts.length-1<t.nc)return flatTable(b,'A table with extremely narrow column boundaries was unfolded into editable cell entries.');
+   if(cuts.length-1<t.nc)return flatTable(b,'A table with extremely narrow column boundaries was unfolded into editable cell entries.',parentTableId);
    let first=grid[0],last=grid.at(-1)!;
    while(last-first<t.nc){if(first>0)first--;else if(last<cuts.length-1)last++;else break;}
    grid[0]=first;grid[grid.length-1]=last;
@@ -191,8 +231,8 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
   const occupancy=new Map();
   for(const c of t.cells){
    const cr=finite(c.row),cc=finite(c.col),rs=Math.max(1,finite(c.rowSpan,1)),cs=Math.max(1,finite(c.colSpan,1));
-   if(!Number.isInteger(cr)||!Number.isInteger(cc)||!Number.isInteger(rs)||!Number.isInteger(cs)||cr<0||cc<0||cr+rs>t.nr||cc+cs>t.nc)return flatTable(b,'A table with inconsistent source cell coordinates was unfolded into editable cell entries.');
-   for(let r=cr;r<cr+rs;r++)for(let col=cc;col<cc+cs;col++){const key=r*t.nc+col;if(occupancy.has(key))return flatTable(b,'Overlapping source table cells were unfolded into editable entries to avoid losing text.');occupancy.set(key,true);}
+   if(!Number.isInteger(cr)||!Number.isInteger(cc)||!Number.isInteger(rs)||!Number.isInteger(cs)||cr<0||cc<0||cr+rs>t.nr||cc+cs>t.nc)return flatTable(b,'A table with inconsistent source cell coordinates was unfolded into editable entries.',parentTableId);
+   for(let r=cr;r<cr+rs;r++)for(let col=cc;col<cc+cs;col++){const key=r*t.nc+col;if(occupancy.has(key))return flatTable(b,'Overlapping source table cells were unfolded into editable entries to avoid losing text.',parentTableId);occupancy.set(key,true);}
   }
   const totalStart=row,prepared:PreparedCell[]=[],heights:number[]=Array(t.nr).fill(20);
   for(let n=0;n<t.cells.length;n++){
@@ -203,7 +243,7 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
    for(const [i,para]of kept.entries()){if(i){text+='\n';displayText+='\n';}const prefix=typeof para.displayPrefix==='string'?para.displayPrefix:'';if(prefix)displayInsertions.push({offset:text.length,text:prefix});text+=textOf(para);displayText+=prefix+textOf(para);}
    const sc=grid[c.col]+2,ec=grid[c.col+Math.max(1,finite(c.colSpan,1))]+1;
    const p=ps.find(p=>textOf(p).trim())||{},style=styleFor(p,true,'표 항목');
-   const width=cuts[ec-1]-cuts[sc-2],needed=estimate(displayText,style.font.size,width),rs=Math.max(1,finite(c.rowSpan,1));
+   const width=cuts[ec-1]-cuts[sc-2],needed=estimate(displayText,style,width),rs=Math.max(1,finite(c.rowSpan,1));
    prepared.push({c,ps,sp,text,displayLength:displayText.length,displayInsertions,sc,ec,style,needed,rs,id:tableId+'/r'+c.row+'/c'+c.col});
   }
   for(const p of [...prepared].sort((a,b)=>a.rs-b.rs)){
@@ -266,7 +306,7 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
  }
  cells.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
  const max_row=row-1,max_col=cuts.length;
- const rows=[...rowHeights].sort((a,b)=>a[0]-b[0]).map(([r,h])=>({sheet_id:1,row_no:r,height_pt:h,attributes_json:json({r:String(r),ht:String(h),customHeight:'1'})}));
+ const rows=[...rowHeights].sort((a,b)=>a[0]-b[0]).map(([r,h])=>({sheet_id:1,row_no:r,height_pt:h,attributes_json:json({r:String(r),ht:String(h),customHeight:'1',...(hiddenRows.has(r)?{hidden:'1'}:{})})}));
  const columnItems=[{min_col:1,max_col:1,width:2}];
  for(let i=0;i<cuts.length-1;i++)columnItems.push({min_col:i+2,max_col:i+2,width:round((cuts[i+1]-cuts[i])/6.6)});
  const columns=columnItems.map((c,i)=>({sheet_id:1,ordinal:i,...c,attributes_json:json({min:String(c.min_col),max:String(c.max_col),width:String(c.width),customWidth:'1'})}));
@@ -278,10 +318,14 @@ export function buildLayout(source:DocumentSource,options:LayoutOptions={}):Layo
   {tag:'pageSetup',xml_text:'<pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/>'}
  ].map((s,i)=>({sheet_id:1,ordinal:i,...s}));
  const sheet:LayoutSheet={sheet_id:1,name:'문서',ordinal:1,max_row,max_col,part_name:'xl/worksheets/sheet1.xml',root_attributes:json({}),cell_records:cells,blank_runs:[],rows,columns,merges,settings};
- return {format:'doc2excel-layout/1',engine:'adaptive-source-layout/1',units,cells,rows,columns,merges,settings,styles,max_row,max_col,sheet,
+ const result:LayoutResult={format:'doc2excel-layout/3',engine:'adaptive-source-layout/3.2',units,cells,rows,columns,merges,settings,styles,max_row,max_col,sheet,
+  presentation_flow:{groups:[...flowGroups].map(([p,members])=>({leader_unit_id:objectKeys.get(p)!,members:members.map(m=>({unit_id:objectKeys.get(m.paragraph)!,separator:m.separator}))})),hidden_units:[...flowHidden].map(([p,reason])=>({unit_id:objectKeys.get(p)!,reason}))},
   compatibility_parts:[{path:'xl/styles.xml',xml_text:makeStylesXml(styles,FONT)}],
   alignmentNormalization:{ruleVersion:alignment.ruleVersion,changes:alignment.changes},
   tables,flattenedTables,warnings,sourceWarnings:source.warnings||[],metrics:{sourceParagraphs:parts.size,coveredParagraphs:covered.size,sourceCharacters:[...parts.values()].reduce((n,p)=>n+p.text.length,0),units:units.length,tables:tables.length,sourceTables:sourceTableCount,nestedTables:nestedTableCount,flattenedTables:flattenedTables.length,displayPrefixUnits:units.filter(u=>u.displayInsertions.length).length,alignmentCorrections:alignment.changes.length,nonTextObjects:source.sourceObjects?.length??source.stats?.sourceObjects??null,pictureObjects:Array.isArray(source.sourceObjects)?source.sourceObjects.filter(o=>o.kind==='pic').length:null,rows:max_row,columns:max_col,merges:merges.length,styles:styles.length,sourceTextExact:true,nonOverlapping:true,maxRowHeightPt:[...rowHeights.values()].reduce((a,b)=>Math.max(a,b),0),estimatedHeights:true,imagesRendered:false}};
+ result.metrics.indentationCorrections=geometry.size;
+ result.selection_groups=buildSelectionGroups(source,result);
+ return result;
 }
 
 export function makeStylesXml(styles:readonly StyleDefinition[],font='바탕'):string{
